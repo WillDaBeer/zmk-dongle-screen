@@ -42,6 +42,23 @@ struct battery_object
     lv_obj_t *label;
 } battery_objects[ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT + SOURCE_OFFSET];
 
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+// Leader indicator: while a leader sequence is pending, the bar and percentage of the half that
+// pressed the leader key turn cyan (yellow and red already mean low battery), so you can see which
+// half BOOT/RESET would act on. A combo fires on the dongle, so then both halves turn cyan.
+// zmk_leader_active_source() comes from the zmk-leader-key fork.
+int zmk_leader_active_source(void);
+#define LEADER_COLOR lv_palette_main(LV_PALETTE_CYAN)
+static int leader_src = -1;
+static bool leader_marks(uint8_t i)
+{
+    return i >= SOURCE_OFFSET &&
+           (leader_src == UINT8_MAX || (leader_src >= 0 && leader_src + SOURCE_OFFSET == i));
+}
+#else
+static bool leader_marks(uint8_t i) { return false; }
+#endif
+
 static lv_color_t battery_image_buffer[ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT + SOURCE_OFFSET][102 * 5];
 
 // Peripheral reconnection tracking
@@ -80,10 +97,16 @@ static bool is_peripheral_reconnecting(uint8_t source, uint8_t new_level)
     return reconnecting;
 }
 
-static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present)
+static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present, bool lead)
 {
 
-    if (level < 1)
+    if (lead && level >= 1)
+    {
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+        lv_canvas_fill_bg(canvas, LEADER_COLOR, LV_OPA_COVER);
+#endif
+    }
+    else if (level < 1)
     {
         lv_canvas_fill_bg(canvas, lv_palette_main(LV_PALETTE_RED), LV_OPA_COVER);
     }
@@ -151,7 +174,8 @@ static void set_battery_symbol(lv_obj_t *widget, struct battery_state state)
     lv_obj_t *symbol = battery_objects[state.source].symbol;
     lv_obj_t *label = battery_objects[state.source].label;
 
-    draw_battery(symbol, state.level, state.usb_present);
+    bool lead = leader_marks(state.source);
+    draw_battery(symbol, state.level, state.usb_present, lead);
 
     if (state.level > 0)
     {
@@ -179,6 +203,10 @@ static void set_battery_symbol(lv_obj_t *widget, struct battery_state state)
         lv_obj_set_style_text_color(label, lv_color_white(), 0);
         lv_label_set_text_fmt(label, "%4u", state.level);
     }
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+    if (lead && state.level >= 1)
+        lv_obj_set_style_text_color(label, LEADER_COLOR, 0);
+#endif
 
     lv_obj_clear_flag(symbol, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(symbol);
@@ -240,6 +268,23 @@ ZMK_SUBSCRIPTION(widget_dongle_battery_status, zmk_usb_conn_state_changed);
 #endif /* !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) */
 #endif /* IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY) */
 
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+// Redraws the halves already seen when the leader starts or ends. lv_timer runs on the display
+// thread, where LVGL calls are safe (see mod_status.c).
+static void leader_lv_timer_cb(lv_timer_t *timer)
+{
+    int src = zmk_leader_active_source();
+    if (src == leader_src)
+        return;
+    leader_src = src;
+    for (int i = SOURCE_OFFSET; i < ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT + SOURCE_OFFSET; i++)
+    {
+        if (last_battery_levels[i] >= 0)
+            set_battery_symbol(NULL, (struct battery_state){.source = i, .level = last_battery_levels[i]});
+    }
+}
+#endif
+
 int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_status *widget, lv_obj_t *parent)
 {
     widget->obj = lv_obj_create(parent);
@@ -271,6 +316,9 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
     init_peripheral_tracking();
 
     widget_dongle_battery_status_init();
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+    lv_timer_create(leader_lv_timer_cb, 100, NULL);
+#endif
 
     return 0;
 }
